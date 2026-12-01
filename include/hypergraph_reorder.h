@@ -54,6 +54,19 @@ typedef enum {
 typedef struct {
   hgr_ecc_method_t method; /* default HGR_ECC_BK */
   int use_parallel;        /* 1 = OpenMP for enumeration + selection */
+  /* Greedy set-cover selection toggle (v6, BK ablation). 1 (default) =
+   * historical behavior: select an edge-covering subset of the enumerated
+   * candidates. 0 (BK only): bypass selection and build the CNH from the
+   * complete enumerated maximal-clique family (order >= 2), which covers
+   * every edge by the maximality property. Validated in hgr_create:
+   * rejected for TriEnum (triangle candidates are not maximal cliques —
+   * the greedy selection is part of that algorithm); accepted as a
+   * documented no-op for EdgeCover (its solver has no greedy selection
+   * stage and never reads the flag); honored for BK, where it is
+   * additionally rejected with node_weighting =
+   * HGR_NODE_WEIGHTING_EDGE_FILL_MASS (those weights ARE the greedy
+   * first-covered edge counts). */
+  int greedy_selection; /* default 1 */
 } hgr_ecc_options_t;
 
 /* Partitioning options */
@@ -77,7 +90,9 @@ typedef struct {
                           MT-KaHyPar verbose) */
 } hgr_runtime_options_t;
 
-/* Options structure (v4: partition.node_weighting added; ABI break vs v3) */
+/* Options structure (v6: ecc.greedy_selection added; ABI break vs v5 —
+ * callers allocate hgr_options_t by value, so mirrors must add the field
+ * in lockstep) */
 typedef struct {
   hgr_ecc_options_t ecc;
   hgr_partition_options_t partition;

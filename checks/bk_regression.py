@@ -5,12 +5,13 @@ Standalone ctypes script (no pytest, no parallax import). Locates the library
 built by the parallax superproject at external/builds/hgdb/lib/ relative to
 the parallax root (three levels up from this file's directory).
 
-ABI note (v5): this script used to carry a v2-era ctypes mirror. Against any
-build >= v3, hgr_get_statistics wrote the full newer struct PAST the end of
-the smaller v2 buffer — an out-of-bounds write / heap corruption (the script
-has been unsafe since v3). The mirrors below are now the v5 layout
-(SOVERSION 5) and must move in lockstep with include/hypergraph_reorder.h
-and src/parallax/ordering/general/hgdb.py::_HGRStatistics.
+ABI note (v5 → v6): this script used to carry a v2-era ctypes mirror.
+Against any build >= v3, hgr_get_statistics wrote the full newer struct
+PAST the end of the smaller v2 buffer — an out-of-bounds write / heap
+corruption (the script has been unsafe since v3). The mirrors below are
+now the v6 layout (options struct with ecc.greedy_selection, SOVERSION 6)
+and must move in lockstep with include/hypergraph_reorder.h and
+src/parallax/ordering/general/hgdb.py::_HGRStatistics.
 
 What it checks
 --------------
@@ -37,6 +38,10 @@ What it checks
    sum(enum_hist) == n_maximal_cliques and, for every order >= 3, the
    enumeration count dominates the cover count (Phase 3 only ever adds
    2-cliques).
+4. v6 greedy-selection ablation (BK only): with ecc.greedy_selection = 0
+   the cover must BE the enumerated maximal-clique family
+   (n_cliques == the n_maximal_cliques pin; cover histogram == enumeration
+   histogram) — any other result means the bypass is not bypassing.
 
 Why the BK pins matter (red/green)
 ----------------------------------
@@ -236,7 +241,7 @@ EXPECTED = {
 
 
 # ---------------------------------------------------------------------------
-# ctypes mirrors of the v5 C API (hypergraph_reorder.h, SOVERSION 5).
+# ctypes mirrors of the v6 C API (hypergraph_reorder.h, SOVERSION 6).
 # MIRROR DISCIPLINE: copy the field order of hgr_statistics_t verbatim; a
 # stale mirror against a newer .so lets hgr_get_statistics write past this
 # buffer (this script's own v2-era mirror did exactly that — see the header
@@ -244,7 +249,11 @@ EXPECTED = {
 # src/parallax/ordering/general/hgdb.py::_HGRStatistics.
 # ---------------------------------------------------------------------------
 class EccOptions(ctypes.Structure):
-    _fields_ = [("method", ctypes.c_int), ("use_parallel", ctypes.c_int)]
+    _fields_ = [
+        ("method", ctypes.c_int),
+        ("use_parallel", ctypes.c_int),
+        ("greedy_selection", ctypes.c_int),  # v6
+    ]
 
 
 class PartitionOptions(ctypes.Structure):
@@ -397,7 +406,7 @@ def edges_to_csr(n, edges):
     return indptr, indices
 
 
-def run_case(lib, n, edges, method):
+def run_case(lib, n, edges, method, greedy_selection=1):
     """Run the full pipeline single-threaded (deterministic ECC ordering)."""
     indptr, indices = edges_to_csr(n, edges)
 
@@ -405,6 +414,7 @@ def run_case(lib, n, edges, method):
     lib.hgr_default_options(ctypes.byref(opts))
     opts.ecc.method = method
     opts.ecc.use_parallel = 0  # serial enumeration: deterministic
+    opts.ecc.greedy_selection = greedy_selection
     opts.runtime.num_threads = 1
     opts.runtime.suppress_output = 1
     opts.partition.n_parts = 2
@@ -477,11 +487,12 @@ def main():
     version = (ctypes.c_int * 3)()
     lib.hgr_version(version)
     print("library: hgr_version %d.%d.%d" % tuple(version))
-    if tuple(version) < (5, 0, 0):
+    if tuple(version) < (6, 0, 0):
         raise SystemExit(
-            "this script's ctypes mirrors are the v5 layout; running it "
-            "against an older .so would corrupt memory (hgr_statistics_t "
-            "is caller-allocated). Rebuild first: "
+            "this script's ctypes mirrors are the v6 layout (options "
+            "struct with ecc.greedy_selection); running it against an "
+            "older .so would corrupt memory or misread options "
+            "(hgr_statistics_t is caller-allocated). Rebuild first: "
             "cmake --build build --target parallax_hgdb"
         )
     print("")
@@ -623,6 +634,52 @@ def main():
                     "%s: no enumeration observables" % mname,
                     failures,
                 )
+        print("")
+
+        # --- greedy-selection ablation (v6, BK only) ---------------------
+        # With greedy_selection = 0 the cover IS the enumerated
+        # maximal-clique family: n_cliques == the n_maximal_cliques pin
+        # and the cover histogram equals the enumeration histogram. Any
+        # other result would mean the bypass is not bypassing.
+        stats_ng, hist_ng, enum_hist_ng, perm_ng = run_case(
+            lib, n, edges, HGR_ECC_BK, greedy_selection=0
+        )
+        print(" BK greedy-off: n_cliques=%d max=%d hist=%s" % (
+            stats_ng.n_cliques, stats_ng.max_clique_size, hist_ng))
+        check(
+            sorted(perm_ng) == list(range(n)),
+            "BK greedy-off: permutation valid",
+            failures,
+        )
+        check(
+            stats_ng.n_maximal_cliques
+            == EXPECTED[fname][HGR_ECC_BK]["n_maximal_cliques"],
+            "BK greedy-off: enumeration unchanged (n_maximal_cliques == %d)"
+            % EXPECTED[fname][HGR_ECC_BK]["n_maximal_cliques"],
+            failures,
+        )
+        check(
+            stats_ng.n_cliques == stats_ng.n_maximal_cliques,
+            "BK greedy-off: cover IS the enumerated family "
+            "(n_cliques == n_maximal_cliques)",
+            failures,
+        )
+        check(
+            hist_ng == enum_hist_ng,
+            "BK greedy-off: cover histogram == enumeration histogram",
+            failures,
+        )
+        check(
+            stats_ng.max_clique_size == EXPECTED[fname][HGR_ECC_BK]["max_clique_size"],
+            "BK greedy-off: max_clique_size == %d"
+            % EXPECTED[fname][HGR_ECC_BK]["max_clique_size"],
+            failures,
+        )
+        check(
+            stats_ng.n_cliques >= EXPECTED[fname][HGR_ECC_BK]["n_cliques"],
+            "BK greedy-off: cover no smaller than the selected cover",
+            failures,
+        )
         print("")
 
     # Informational only - does not hold robustly on these fixtures.

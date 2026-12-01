@@ -3,7 +3,10 @@
 // Phase 1 enumerates all maximal cliques (size >= 2) via a degeneracy-
 // ordered parallel Bron-Kerbosch with pivoting (Eppstein-Löffler-Strash
 // outer loop, Tomita pivot rule); Phase 2/3 are the shared greedy
-// selection and 2-clique remainder in ecc_common.cpp.
+// selection and 2-clique remainder in ecc_common.cpp. With
+// greedy_selection disabled (v6 ablation) Phase 2/3 are skipped and the
+// cover is the complete enumerated family (still complete edge coverage:
+// every edge lies in some maximal clique).
 #include "hypergraph_reorder/ecc.hpp"
 
 #include <algorithm>
@@ -278,8 +281,9 @@ std::vector<std::vector<index_t>> find_maximal_cliques(
 }  // namespace
 
 // Bron-Kerbosch ECC solver: Phase 1 enumerates maximal cliques (size >= 2)
-// via degeneracy-ordered parallel Bron-Kerbosch with pivoting; Phase 2/3 are
-// the shared greedy selection and 2-clique remainder.
+// via degeneracy-ordered parallel Bron-Kerbosch with pivoting; Phase 2/3
+// are the shared greedy selection and 2-clique remainder (skipped when
+// greedy_selection is disabled — the cover is then the enumerated family).
 BronKerboschEccSolver::BronKerboschEccSolver(const EccOptions& opts)
     : opts_(opts) {}
 
@@ -321,27 +325,59 @@ CliqueCover BronKerboschEccSolver::solve(const Graph& graph) {
 
   // Stage 4 of 8 (v5): greedy Phase 2 (selection) + Phase 3 (remainder),
   // then cover CSR construction — all inside the stage-4 timing window
-  // (WP2 D3).
+  // (WP2 D3). With greedy_selection disabled (v6 ablation) Phase 2/3 are
+  // skipped and the cover IS the enumerated maximal-clique family: it
+  // covers every edge by the maximality property (every edge lies in some
+  // maximal clique), so the Phase-3 safety net is provably unnecessary
+  // here. The family is canonicalized with the same order Phase 2 uses
+  // (members ascending; cliques by size desc / lexicographic asc) so the
+  // clique ids — and hence the CNH — do not depend on the Phase-1 OpenMP
+  // schedule. No edge masses are recorded: the first-covered counts are a
+  // Phase-2 by-product and do not exist without the selection (the
+  // edge_fill_mass weighting combination is rejected at the C API
+  // boundary; Hypergraph::from_clique_cover re-checks as a backstop).
   if (!opts_.suppress_output)
     std::cout << "Selecting covering cliques..." << std::endl;
   Timer greedy_timer;
-  std::vector<uint64_t> covered_bits;
-  std::vector<index_t> masses;
-  all_cliques =
-      detail::select_covering_cliques(graph, all_cliques, covered_bits, masses);
 
-  // Phase 3: Cover remaining edges with 2-cliques
-  detail::cover_remaining_edges(graph, covered_bits, all_cliques, masses);
+  if (opts_.greedy_selection) {
+    std::vector<uint64_t> covered_bits;
+    std::vector<index_t> masses;
+    all_cliques =
+        detail::select_covering_cliques(graph, all_cliques, covered_bits, masses);
 
-  // Cover construction (and the mass move) is timed inside stage 4
-  // (WP2 D3): the CSR build is O(n + K) and was the dominant part of the
-  // v5 untimed total-minus-stages gap.
+    // Phase 3: Cover remaining edges with 2-cliques
+    detail::cover_remaining_edges(graph, covered_bits, all_cliques, masses);
+
+    // Cover construction (and the mass move) is timed inside stage 4
+    // (WP2 D3): the CSR build is O(n + K) and was the dominant part of the
+    // v5 untimed total-minus-stages gap.
+    CliqueCover cover(graph.n_vertices(), std::move(all_cliques));
+    cover.set_edge_mass(std::move(masses));
+    stats_.time_greedy_ms = greedy_timer.elapsed_ms();
+
+    if (!opts_.suppress_output)
+      std::cout << "Total cliques: " << cover.n_cliques() << std::endl;
+
+    return cover;
+  }
+
+  for (auto& clique : all_cliques) {
+    std::sort(clique.begin(), clique.end());
+  }
+  std::sort(all_cliques.begin(), all_cliques.end(),
+            [](const std::vector<index_t>& a, const std::vector<index_t>& b) {
+              if (a.size() != b.size()) return a.size() > b.size();
+              return a < b;  // lexicographic on ascending member lists
+            });
+
   CliqueCover cover(graph.n_vertices(), std::move(all_cliques));
-  cover.set_edge_mass(std::move(masses));
   stats_.time_greedy_ms = greedy_timer.elapsed_ms();
 
-  if (!opts_.suppress_output)
-    std::cout << "Total cliques: " << cover.n_cliques() << std::endl;
+  if (!opts_.suppress_output) {
+    std::cout << "Greedy selection disabled: using all "
+              << cover.n_cliques() << " enumerated cliques" << std::endl;
+  }
 
   return cover;
 }

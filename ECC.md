@@ -1,7 +1,8 @@
 # Edge-Clique Cover (ECC) Methods
 
-This document describes the edge-clique cover methods implemented in HG-DB
-v4.1.0, which are the core algorithmic contribution of the library.
+This document describes the edge-clique cover methods implemented in
+HG-DB (as of v6.0.0, which adds the greedy-selection ablation toggle),
+which are the core algorithmic contribution of the library.
 
 ## Overview
 
@@ -70,6 +71,15 @@ A scalable baseline; candidates are limited to triangles (order-3 cliques).
 
 Best CNH quality; **exponential worst case** — accepted explicitly (no
 guard).
+
+**Greedy-selection toggle (v6).** Phase 2 can be bypassed for `BK` via
+`EccOptions::greedy_selection = false` (C: `hgr_ecc_options_t::
+greedy_selection = 0`; Parallax: `HGDBConfig(greedy_selection=False)`,
+a configuration field like `n_parts`/`objective`/`node_weighting`).
+The cover is then the **complete enumerated maximal-clique
+family** (order ≥ 2) — still a complete edge cover by the maximality
+property (every edge lies in some maximal clique), so Phase 3 remains
+provably unnecessary. See [Greedy-selection ablation](#greedy-selection-ablation-v6).
 
 ## Shared Phase 2: Classical Greedy Set-Cover Selection
 
@@ -172,12 +182,64 @@ enumeration entirely and produced the trivial all-2-clique cover.
 |-----------|---------|-------------|
 | `method` | `kBk` | ECC method: `kEdgeCover` / `kTriEnum` / `kBk` |
 | `use_parallel` | `true` | OpenMP for Phase-1 **enumeration only** (the greedy selection is inherently sequential) |
+| `greedy_selection` | `true` | v6 ablation toggle: `false` (BK only) builds the CNH from the complete enumerated maximal-clique family — see [Greedy-selection ablation](#greedy-selection-ablation-v6) |
 | `num_threads` | `0` | Thread count (0 = auto-detect) |
 | `suppress_output` | `true` | Suppress ECC progress output |
 
 The deleted flags `use_maximal_cliques`, `greedy_only`,
 `max_clique_enum_vertices`, and `max_clique_enum_edges` had no equivalent —
 their behavior is replaced by the explicit `method` choice.
+
+## Greedy-selection ablation (v6)
+
+**Motivation.** Minimizing the cover cardinality does not necessarily
+improve the partition: removing redundant cliques shrinks the CNH but
+also changes the partitioning units, their weights, and the feasible
+balanced assignments. The toggle exposes that trade-off experimentally:
+`greedy_selection = true` (default, historical pipeline) vs `false`
+(CNH from the full enumeration).
+
+**Semantics with the toggle off (BK only).**
+
+- The cover is the complete enumerated maximal-clique family of order
+  ≥ 2. Edge coverage is preserved by the maximality property; Phase 3 is
+  provably a no-op and is skipped.
+- The family is canonicalized exactly like the Phase-2 candidates
+  (members ascending; cliques by size desc / lexicographic asc), so the
+  clique ids — and hence the CNH — remain independent of the Phase-1
+  OpenMP schedule (same determinism guarantee as the greedy path).
+- **No edge masses are recorded**: the first-covered counts are a Phase-2
+  by-product and do not exist without the selection.
+- Statistics: `n_cliques == n_maximal_cliques`,
+  `clique_order_counts == maximal_clique_enumeration_histogram` (the
+  enumerated-vs-selected compression factor is exactly 1 — no selection
+  happened, which is the meaningful reading), and `time_greedy_ms` covers
+  only the cover-CSR construction (stages 2–3 and 5–8 unchanged;
+  `time_total_ms >= sum(stages)` still holds). Degeneracy and the
+  enumeration histogram are unaffected.
+
+**Strict validation (C API `hgr_create`, mirrored in the Parallax
+wrapper).** The toggle is honored for `BK` only:
+
+- `greedy_selection = 0` + `TriEnum` → error: triangle candidates are
+  **not** maximal cliques, and the greedy selection is part of the
+  TriEnum algorithm — bypassing it there would not mean what the flag
+  documents.
+- `greedy_selection = 0` + `EdgeCover` → **accepted as a documented
+  no-op**: the EdgeCover solver has no greedy selection stage (it never
+  reads the flag), so behavior is identical to `greedy_selection = 1`.
+  The Parallax wrapper passes the combination through silently.
+- `greedy_selection = 0` + `node_weighting = edge_fill_mass` (BK path)
+  → error: those weights **are** the Phase-2 first-covered edge counts;
+  without the selection they do not exist, and no alternative weighting
+  definition is introduced silently. (`EdgeCover`'s masses are the
+  all-ones Phase-3 remainder — toggle-independent — so `EdgeCover` +
+  `edge_fill_mass` remains valid with the toggle off.)
+  `unit`, `clique_size`, and `vertex_share` are cover-derived and fully
+  compatible.
+
+Default `greedy_selection = 1` preserves bit-identical backward
+compatibility (verified by the cover-hash pins and the full test suite).
 
 ## Clique-Node Hypergraph Construction
 
@@ -244,7 +306,11 @@ Per-scheme notes:
   Phase-2 `uncovered_count` already computed during greedy selection;
   Phase-3 remainder 2-cliques get mass 1). The mass array is recorded by
   all three ECC solvers; a missing/mis-sized array is a solver bug and
-  throws, not a user error.
+  throws, not a user error. **Requires greedy selection**: the weights
+  are defined by the greedy acceptance order, so the v6 toggle
+  `greedy_selection = false` (BK) is rejected for this scheme — the
+  combination fails validation at `hgr_create` / in the Parallax wrapper
+  rather than silently switching to a different weight definition.
 
 ### Interior-vertex bound (hard invariant for weighted modes)
 
@@ -288,9 +354,11 @@ whose arrival order is canonicalized away). `vertex_share` remainders go
 to the lowest clique ids — the greedy acceptance order, a *defined*
 order rather than an incidental one; `edge_fill_mass` attribution
 likewise follows the greedy acceptance order and is fully deterministic
-(no process/thread-count caveats). End-to-end result determinism
-additionally requires MT-KaHyPar's `deterministic` preset; a fixed seed
-alone does not pin the partition search.
+(no process/thread-count caveats). With `greedy_selection = false` (v6)
+the same guarantee holds via the identical canonicalization of the
+enumerated family. End-to-end result determinism additionally requires
+MT-KaHyPar's `deterministic` preset; a fixed seed alone does not pin the
+partition search.
 
 ### Mode interactions
 
@@ -301,6 +369,10 @@ alone does not pin the partition search.
 | `EdgeCover` + `vertex_share` | each vertex's 2-cliques receive SCALE/2 each (+1 to the lower-id one for odd SCALE) |
 | Triangle-free graph + any mode | BK/TriEnum covers degenerate to all-2-cliques → `clique_size ≡ unit×2` (why the v3→v4 default flip is invisible on triangle-free fixtures) |
 | `vertex_share` at SCALE = 1 | lowest-id-clique attribution — **not** equivalent to `clique_size` |
+| BK greedy-off + triangle-free graph | cover ≡ the greedy cover ≡ `EdgeCover`'s cover (every maximal clique is an edge) — the ablation is invisible there |
+| BK greedy-off + `edge_fill_mass` | **rejected** (validation; see [Greedy-selection ablation](#greedy-selection-ablation-v6)) |
+| BK greedy-off + `unit`/`clique_size`/`vertex_share` | supported — weights are cover-derived (W = `n_cliques` / `total_pins` / SCALE·`n_nonisolated`) |
+| `EdgeCover` + `greedy_selection = false` | accepted no-op — the EdgeCover solver has no greedy stage and never reads the flag; behavior identical to the default |
 
 ## Partitioning and the km1 objective
 
@@ -358,6 +430,11 @@ candidates; no clique list is retained.
 - `n_cliques <= n_maximal_cliques`: the cover cannot exceed the
   candidate set plus per-edge remainders... on BK the remainder is
   provably empty, so the cover count is at most the enumeration count.
+- With `greedy_selection = false` (BK, v6) the two collapse: the cover
+  **is** the enumerated family — `n_cliques == n_maximal_cliques` and
+  `cover_counts == enum_counts` (the enumerated-vs-selected compression
+  factor is exactly 1, which is the meaningful reading when no selection
+  ran).
 
 ## Timing model (v5)
 
@@ -369,7 +446,7 @@ plus the total:
 | 1 | `time_ingestion_ms` | C-side CSR copy + `CSRMatrix` + graph build |
 | 2 | `time_degeneracy_ms` | Matula-Beck ordering + rank[] (BK only; 0.0 otherwise) |
 | 3 | `time_enumeration_ms` | Phase 1 (BK / triangle enumeration + merge; 0.0 for EdgeCover) |
-| 4 | `time_greedy_ms` | Phase 2 selection + Phase 3 remainder (EdgeCover: Phase 3 alone) |
+| 4 | `time_greedy_ms` | Phase 2 selection + Phase 3 remainder (EdgeCover: Phase 3 alone; BK greedy-off: cover-CSR construction alone) |
 | 5 | `time_cnh_ms` | CNH construction incl. node weighting |
 | 6 | `time_partition_ms` | MT-KaHyPar partitioning |
 | 7 | `time_separator_ms` | CNH-partition → vertex separator mapping |

@@ -19,6 +19,18 @@ struct EccOptions {
                                      // (the greedy selection is sequential)
   int num_threads = 0;                // 0 = auto-detect
   bool suppress_output = true;
+  // Greedy-selection toggle (v6, BK ablation). true (default): historical
+  // pipeline — Phase 2 selects an edge-covering subset of the enumerated
+  // candidates, Phase 3 adds 2-clique remainders. false: honored by the BK
+  // solver only — the cover IS the complete enumerated maximal-clique
+  // family (order >= 2), which covers every edge by the maximality
+  // property; no edge masses are recorded (first-covered counts do not
+  // exist without the selection), so edge_fill_mass weighting is
+  // unavailable on that path. Validated at the C API boundary: TriEnum
+  // never sees it false (its candidates are triangles, not maximal
+  // cliques — the selection is part of the algorithm); EdgeCover ignores
+  // the flag entirely (no greedy stage) and is accepted as a no-op.
+  bool greedy_selection = true;
 };
 
 // Strategy interface: graph in, edge-clique cover out.
@@ -44,7 +56,8 @@ class EccSolver {
 // src/ecc_bk.cpp).
 
 // Edge-cover ECC solver: every edge becomes a 2-clique; no candidate
-// enumeration, no greedy selection (ablation baseline).
+// enumeration, no greedy selection (ablation baseline). The
+// greedy_selection toggle is irrelevant here and ignored (v6).
 class EdgeCoverEccSolver : public EccSolver {
  public:
   explicit EdgeCoverEccSolver(const EccOptions& opts);
@@ -71,7 +84,9 @@ class TriangleEnumEccSolver : public EccSolver {
 
 // Bron-Kerbosch ECC solver: Phase 1 enumerates all maximal cliques (size
 // >= 2) via degeneracy-ordered parallel Bron-Kerbosch with pivoting, then
-// shared Phase 2/3. Exponential worst case; no size guard (spec D2).
+// shared Phase 2/3 — unless greedy_selection is disabled (v6 ablation), in
+// which case the cover is the complete enumerated family. Exponential
+// worst case; no size guard (spec D2).
 class BronKerboschEccSolver : public EccSolver {
  public:
   explicit BronKerboschEccSolver(const EccOptions& opts);

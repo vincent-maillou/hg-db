@@ -10,10 +10,10 @@
 
 /* Fallbacks when the build system does not inject the project version */
 #ifndef HGR_VERSION_MAJOR
-#define HGR_VERSION_MAJOR 5
+#define HGR_VERSION_MAJOR 6
 #endif
 #ifndef HGR_VERSION_MINOR
-#define HGR_VERSION_MINOR 3
+#define HGR_VERSION_MINOR 0
 #endif
 #ifndef HGR_VERSION_PATCH
 #define HGR_VERSION_PATCH 0
@@ -131,6 +131,7 @@ extern "C" hgr_reorderer_t* hgr_create(const hgr_options_t* opts) {
           break;
       }
       cpp_opts.ecc.use_parallel = opts->ecc.use_parallel != 0;
+      cpp_opts.ecc.greedy_selection = opts->ecc.greedy_selection != 0;
 
       // Partition options
       cpp_opts.partition.n_parts = opts->partition.n_parts;
@@ -189,6 +190,37 @@ extern "C" hgr_reorderer_t* hgr_create(const hgr_options_t* opts) {
               "HGR_NODE_WEIGHTING_EDGE_FILL_MASS)");
       }
 
+      // Greedy-selection ablation (v6): strict combination validation —
+      // a silent fallback would corrupt ablation A/B comparisons. The
+      // toggle is honored for BK and rejected for TriEnum (its candidates
+      // are triangles, not maximal cliques — bypassing selection there
+      // would change the flag's documented meaning). EdgeCover has no
+      // greedy selection stage at all (its solver never reads the flag),
+      // so the combination is accepted as a documented no-op and behaves
+      // identically to greedy_selection = 1. edge_fill_mass weighting is
+      // excluded only on the BK path: those weights ARE the Phase-2
+      // first-covered edge counts, which do not exist without the
+      // selection (EdgeCover's masses are the all-ones Phase-3 remainder,
+      // independent of the toggle).
+      if (!cpp_opts.ecc.greedy_selection) {
+        if (cpp_opts.ecc.method == EccMethod::kTriEnum) {
+          throw std::invalid_argument(
+              "hgr_create: ecc.greedy_selection = 0 is not supported for "
+              "ecc.method = HGR_ECC_TRI_ENUM (triangle candidates are not "
+              "maximal cliques; the greedy selection is part of the "
+              "TriEnum algorithm)");
+        }
+        if (cpp_opts.ecc.method == EccMethod::kBk &&
+            cpp_opts.partition.node_weighting == NodeWeighting::kEdgeFillMass) {
+          throw std::invalid_argument(
+              "hgr_create: partition.node_weighting = "
+              "HGR_NODE_WEIGHTING_EDGE_FILL_MASS requires "
+              "ecc.greedy_selection = 1 (edge_fill_mass weights are the "
+              "greedy selection's first-covered edge counts, which do not "
+              "exist without it)");
+        }
+      }
+
       // Runtime options
       cpp_opts.runtime.num_threads = opts->runtime.num_threads;
       cpp_opts.runtime.suppress_output = opts->runtime.suppress_output != 0;
@@ -225,6 +257,7 @@ extern "C" void hgr_default_options(hgr_options_t* opts) {
                          ? HGR_ECC_TRI_ENUM
                          : HGR_ECC_BK;
   opts->ecc.use_parallel = cpp_opts.ecc.use_parallel ? 1 : 0;
+  opts->ecc.greedy_selection = cpp_opts.ecc.greedy_selection ? 1 : 0;
 
   opts->partition.n_parts = static_cast<int64_t>(cpp_opts.partition.n_parts);
   opts->partition.imbalance = cpp_opts.partition.imbalance;
